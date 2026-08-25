@@ -14,12 +14,16 @@ requires-python = ">=3.11"
 # The ``opencode`` CLI (and Node, for the guard plugin) are external prerequisites,
 # not pip deps.
 dependencies = [
+  "gpumutex",
   "kernelguard",
   "pygpubench @ git+https://github.com/apaz-cli/pygpubench",
   "torch",
   "numpy",
   "PyYAML>=6.0",
 ]
+# gpumutex ships libgpumutex.so, LD_PRELOADed into every process that may touch
+# the GPU so exactly one process tree holds a card at a time (kernelthing/gpupool.py).
+#
 # pygpubench (+ torch) is the DEFAULT scoring engine (kernelthing/bench.py
 # runs each kernel in pygpubench's adversarial, sandboxed subprocess).
 # ``--no-pygpubench`` bypasses it for command-scored problems.
@@ -37,13 +41,10 @@ kernelthing = "kernelthing.cli:main"
 include = ["kernelthing*"]
 
 # The opencode PreToolUse guard plugin ships inside the package (loaded by
-# opencode as an external plugin; see kernelthing/opencode_client.py). The
-# GPU-lock shim (libktgpu.so) is compiled from native/ktgpu.c by setup.py's
-# build hook; both the source and the built object ship with the package.
+# opencode as an external plugin; see kernelthing/opencode_client.py).
 [tool.setuptools.package-data]
 kernelthing = [
   "oc_guard/*.js", "oc_guard/*.json", "webui/*.html", "webui/*.js",
-  "native/*.c", "libktgpu.so",
 ]
 
 [tool.pytest.ini_options]

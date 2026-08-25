@@ -1,0 +1,7 @@
+
+Expose timings to setup agent, put limits
+Enforce efficient setup for utilization
+Dissect traces for instruction following
+UI for viewing rollout
+Longer timeout
+Figure out Explore/Exploit

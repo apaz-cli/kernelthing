@@ -250,13 +250,13 @@ def test_no_config_allows_everything(tmp_path):
 
 
 # --- GPU allocation hardening (bash) ----------------------------------------
-# GPU access is mediated by the libktgpu.so LD_PRELOAD shim (auto-assigns a
-# locked card on first CUDA use). Running GPU tools directly is fine now; what is
-# blocked is any attempt to touch or inspect the allocation machinery.
+# GPU access is mediated by gpumutex (auto-assigns a locked card on first CUDA
+# use). Running GPU tools directly is fine now; what is blocked is any attempt to
+# touch or inspect the allocation machinery.
 
 
 def test_bash_ncu_runs_unwrapped(tmp_path):
-    # No wrapper needed anymore -- the shim assigns a card transparently.
+    # No wrapper needed anymore -- gpumutex assigns a card transparently.
     cfg = _cfg(tmp_path)
     r = _decide(cfg, "bash", {"command": "/usr/local/cuda/bin/ncu --set full ./bench"})
     assert not r["blocked"]
@@ -294,7 +294,20 @@ def test_bash_ld_preload_override_blocked(tmp_path):
 
 def test_bash_read_shim_blocked(tmp_path):
     cfg = _cfg(tmp_path)
-    r = _decide(cfg, "bash", {"command": "cat /x/libktgpu.so | strings"})
+    r = _decide(cfg, "bash", {"command": "cat /x/libgpumutex.so | strings"})
+    assert r["blocked"]
+
+
+def test_bash_forge_gpumutex_claim_blocked(tmp_path):
+    # Handing yourself LIBGPUMUTEX_CLAIMED is the shape a queue-jump would take.
+    cfg = _cfg(tmp_path)
+    r = _decide(cfg, "bash", {"command": "LIBGPUMUTEX_CLAIMED=0 python3 bench.py"})
+    assert r["blocked"]
+
+
+def test_bash_set_gpumutex_pool_blocked(tmp_path):
+    cfg = _cfg(tmp_path)
+    r = _decide(cfg, "bash", {"command": "GPUMUTEX_VISIBLE_DEVICES=0,1 ./bench"})
     assert r["blocked"]
 
 

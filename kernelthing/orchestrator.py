@@ -495,20 +495,23 @@ class Orchestrator:
         plus ``baseline_median`` when ``emit_baseline`` is set (so the seed can
         pin it for later scores) and ``stderr_tail`` when the scorer wrote to
         stderr. ``bench`` is the raw measurement record (per-repeat timings).
-        GPU exclusivity is handled inside the subprocess by the libktgpu shim.
+
+        The card is pinned through ``GPUMUTEX_VISIBLE_DEVICES`` rather than a
+        flag, which is the same way an agent's sandbox names its pool -- so a
+        scorer picks its card up from the environment identically wherever it was
+        launched from, and there is no second way to say the same thing. GPU
+        exclusivity inside the subprocess is then gpumutex's.
         """
         prob_dir = wt / self.problem.rel_dir
-        cmd = [
-            sys.executable, "-m", "kernelthing", "score", str(prob_dir),
-            "--gpu", str(gpu_index), "--override-gpu",
-        ]
+        cmd = [sys.executable, "-m", "kernelthing", "score", str(prob_dir)]
         if emit_baseline:
             cmd.append("--emit-baseline")
         elif baseline_median is not None:
             cmd += ["--baseline-median", repr(baseline_median)]
         try:
             r = subprocess.run(
-                cmd, cwd=str(prob_dir), capture_output=True, text=True, timeout=1800
+                cmd, cwd=str(prob_dir), capture_output=True, text=True, timeout=1800,
+                env=dict(os.environ, GPUMUTEX_VISIBLE_DEVICES=str(gpu_index)),
             )
         except subprocess.TimeoutExpired:
             return {"correct": False, "metric": None, "error": "score timeout"}
@@ -568,8 +571,8 @@ class Orchestrator:
             if cheats:
                 err = "kernelguard: " + ", ".join(x["file"] for x in cheats)
                 return False, None, err, {"kernelguard": cheats}
-        # GPU access is serialized by the libktgpu.so shim inside pygpubench's
-        # isolated worker (see bench._gpu_env) -- no in-process flock needed.
+        # GPU access is serialized by gpumutex inside pygpubench's isolated
+        # worker (see bench._gpu_env) -- no in-process flock needed.
         return self._score_worktree(wt, gpu_index=gpu_index)
 
     # --- async evolutionary search ---
@@ -610,9 +613,9 @@ class Orchestrator:
         """Worker: fork a worktree, run one agent turn, then (serialized) score it.
 
         Pure git plumbing is taken under ``self._git_lock``; the agent turn and the
-        benchmark run outside it. GPU exclusivity is handled by the ``libktgpu.so``
-        LD_PRELOAD shim: the agent's processes and the bench's isolated worker
-        each flock a per-device lockfile (named in kernelthing/gpupool.py) on
+        benchmark run outside it. GPU exclusivity is handled by gpumutex: the
+        agent's process tree and the bench's isolated worker each claim a card
+        from the pool -- flocking its lockfile under ``gpupool.lock_dir()`` -- on
         first CUDA use. Returns the scored Member; never raises.
 
         Everything about the attempt lands in ``members/<id>/`` -- the exact

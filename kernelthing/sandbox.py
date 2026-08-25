@@ -27,9 +27,10 @@ NVIDIA_CTRL_NODES = [
 
 def _nvidia_nodes(indices: Sequence[int]) -> list[str]:
     """Per-device nodes for the pool (``/dev/nvidia<i>``) plus the shared control
-    nodes. With no indices given, fall back to the first two cards so callers that
-    don't specify a pool (e.g. tests) still get a working GPU binding."""
-    idx = list(indices) if indices else [0, 1]
+    nodes. With no indices given, fall back to every card actually present rather
+    than to a guess, so a caller that doesn't specify a pool (e.g. tests) still
+    gets a working GPU binding on any machine."""
+    idx = list(indices) or gpupool.visible_indices()
     return [f"/dev/nvidia{i}" for i in idx] + NVIDIA_CTRL_NODES
 
 # Extra device nodes Nsight Compute (ncu) needs to read GPU performance
@@ -71,12 +72,12 @@ def wrap(
     real locations -- used for opencode's own session/cache state so the
     implementer's ``-s`` session persists across rounds. ``ncu``: also bind the
     GPU performance-counter capability nodes so Nsight Compute can profile.
-    ``gpu_indices``: the GPU pool. Their per-device nodes are bound so kernels can
-    run, and each device's flock lockfile (``gpupool.lock_path``) is bound
-    read-write at its real path so the ``libktgpu.so`` shim inside the sandbox
-    shares the same inode -- and therefore the same flock -- as the orchestrator's
-    benchmark (the locks live under /tmp, which the sandbox otherwise masks with a
-    fresh tmpfs; the explicit binds reach through it).
+    ``gpu_indices``: the GPU pool, whose per-device nodes are bound so kernels can
+    run. gpumutex's lock directory (``gpupool.lock_dir``) is bound read-write at
+    its real path so a preloaded process inside the sandbox flocks the same
+    inodes -- and so queues in the same line -- as the orchestrator's benchmark
+    (the locks live under /tmp, which the sandbox otherwise masks with a fresh
+    tmpfs; the explicit bind reaches through it).
     """
     if not enabled:
         return inner_argv
@@ -112,13 +113,15 @@ def wrap(
         if Path(node).exists():
             args += ["--dev-bind", node, node]
 
-    # GPU mutex lockfiles (one per pool device): bound after --tmpfs /tmp so they
-    # reach through the mask (same inode as the host => the shim's flock
-    # coordinates with the scorer across the sandbox boundary).
-    for idx in gpu_indices:
-        lock = gpupool.lock_path(idx)
-        if Path(lock).exists():
-            args += ["--bind", str(lock), str(lock)]
+    # gpumutex's lock directory: bound after --tmpfs /tmp so it reaches through
+    # the mask (same inodes as the host => the sandboxed process's flock and wait
+    # queue coordinate with the scorer's across the sandbox boundary). The whole
+    # directory, not the lockfiles alone: gpumutex creates queue tickets in there
+    # as processes line up, and a ticket the host cannot see is a lost place in
+    # line.
+    locks = gpupool.lock_dir()
+    if locks.is_dir():
+        args += ["--bind", str(locks), str(locks)]
 
     # Mask skill directories so opencode loads no user-level skills.
     for home in SKILL_HOMES:

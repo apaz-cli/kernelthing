@@ -90,15 +90,16 @@ def build_opencode_env(
 ) -> tuple[dict[str, Any], list[Path]]:
     """Build the env dict and opencode state dirs shared by run/run_interactive.
 
-    GPU access is mediated by the ``libktgpu.so`` LD_PRELOAD shim: we set
-    ``KERNELTHING_GPU_POOL`` to the whole pool and inject the shim so the first
-    CUDA call in any agent-spawned process flocks a free card and pins
-    ``CUDA_VISIBLE_DEVICES`` to it. ``CUDA_VISIBLE_DEVICES=""`` stays as a
-    fail-closed backstop: a process that somehow evades the shim sees no GPU
-    rather than an unlocked one.
+    GPU access is mediated by gpumutex: we name the whole pool in
+    ``GPUMUTEX_VISIBLE_DEVICES`` and preload ``libgpumutex.so``, so the first real
+    CUDA call anywhere in the agent's process tree claims one free card and pins
+    ``CUDA_VISIBLE_DEVICES`` to it -- for that call and every descendant, until
+    the last of them exits. ``CUDA_VISIBLE_DEVICES=""`` stays as a fail-closed
+    backstop: a process that somehow loses the preload sees no GPU rather than an
+    unlocked one.
     """
     env = dict(os.environ)
-    gpupool.apply_shim_env(env, gpu_pool)
+    gpupool.apply_gpumutex_env(env, gpu_pool)
 
     oc_config: dict[str, Any] = {"snapshot": False}
     if guard is not None:

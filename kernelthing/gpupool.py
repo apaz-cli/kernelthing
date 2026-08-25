@@ -1,54 +1,63 @@
-"""The GPU pool: device discovery, lockfile naming, and the shim's environment.
+"""The GPU pool: device discovery, the gpumutex lock directory, and its environment.
 
-kernelthing gives each GPU-using process exclusive use of one card. The
-mechanism that enforces this -- flocking a per-card lockfile on the process's
-first CUDA call -- lives entirely in the LD_PRELOAD shim (``native/ktgpu.c``,
-whose header tells that story). Nothing in this module takes a GPU lock; it is
-everything the orchestrator does *around* the shim, before any shimmed process
-exists:
+kernelthing gives each GPU-using process tree exclusive use of one card. The
+mechanism that enforces this lives entirely in ``libgpumutex.so`` (the
+``gpumutex`` package, LD_PRELOAD'd into everything the orchestrator spawns): on
+the first real CUDA call, a preloaded process queues for a free card out of
+``GPUMUTEX_VISIBLE_DEVICES``, flocks that card's lockfile under
+``GPUMUTEX_LOCK_DIR``, and pins ``CUDA_VISIBLE_DEVICES`` to it for the rest of
+the tree. Nothing in this module takes a GPU lock; it is everything the
+orchestrator does *around* gpumutex, before any preloaded process exists:
 
 * **Identify cards** (``gpu_uuid``, ``gpu_name``, ``gpu_architecture``,
   ``discover_gpus``, ``warm_cache``): cached ``nvidia-smi`` queries.
 
-* **Name each card's lockfile** (``lock_path``): a per-UUID file in the system
-  temp dir, created empty here so bubblewrap can bind it into each sandbox at
-  the same path (see ``sandbox.wrap``). Every process on the box that targets
-  a card therefore flocks the same inode -- across sandboxes and across
-  kernelthing instances.
+* **Locate the lock directory** (``lock_dir``): the one directory gpumutex keeps
+  its per-card lockfiles and wait queue in, created here so bubblewrap can bind
+  it into each sandbox at the same path (see ``sandbox.wrap``). Every process on
+  the box under gpumutex therefore queues on the same files -- across sandboxes,
+  across kernelthing instances, and alongside anything else the user runs under
+  ``gpumutex-run``.
 
-* **Build the shim's environment** (``gpu_pool_spec``, ``apply_shim_env``):
-  serialize the pool as ``UUID=lockpath;...``, inject ``LD_PRELOAD``, blank
-  ``CUDA_VISIBLE_DEVICES`` (fail-closed), and set ``TORCH_CUDA_ARCH_LIST`` so
-  kernel builds never touch CUDA and can run outside the lock.
+* **Build gpumutex's environment** (``apply_gpumutex_env``): name the pool in
+  ``GPUMUTEX_VISIBLE_DEVICES``, ask for one card per tree, point at the lock
+  directory, inject ``LD_PRELOAD``, blank ``CUDA_VISIBLE_DEVICES``
+  (fail-closed), and set ``TORCH_CUDA_ARCH_LIST`` so kernel builds never touch
+  CUDA and can run outside the lock.
 
 * **Choose the pool and warn about it** (``candidate_gpus``,
   ``check_architecture_mismatch``).
 
-Everything is keyed on the device's *physical* UUID (``nvidia-smi
---query-gpu=uuid``), never the CUDA index: the index is relative to each
-process's ``CUDA_VISIBLE_DEVICES`` masking/ordering, so index 0 in one process
-can be a different card than index 0 in another. The UUID is invariant, so two
-processes that name the same GPU by different indices still share one lock.
+gpumutex names cards by index, resolved against ``/dev/nvidiaN`` -- a physical
+device node, not a CUDA enumeration slot -- so the pool survives any masking or
+reordering of ``CUDA_VISIBLE_DEVICES``. It does **not** survive being re-derived
+from ``nvidia-smi`` inside a sandbox, which renumbers from what it can see; every
+index here is a host index, and ``inherited_pool`` is how one crosses that
+boundary intact. The physical UUID (``nvidia-smi --query-gpu=uuid``) is still what
+``check_busy_gpus`` matches other people's compute processes on, since that is how
+``nvidia-smi`` reports them.
 """
-
 from __future__ import annotations
 
 import contextlib
-import re
+import os
 import shutil
 import subprocess
-import tempfile
 from collections.abc import MutableMapping
 from pathlib import Path
 
+import gpumutex
+
+_GPUS_CACHE: list[dict[str, object]] | None = None
 _UUID_CACHE: dict[int, str] = {}
 _ARCH_CACHE: dict[int, str] = {}
 _NAME_CACHE: dict[int, str] = {}
 
-# libktgpu.so LD_PRELOAD shim, compiled next to this package by setup.py's build
-# hook. Injected into scorer/agent processes so the first CUDA call flocks a free
-# card from the pool; see native/ktgpu.c and gpu_pool_spec / apply_shim_env.
-SHIM_PATH = Path(__file__).resolve().parent / "libktgpu.so"
+# Where libgpumutex keeps its per-card lockfiles and wait queue. Mirrors
+# GPUMUTEX_LOCK_DIR_DEFAULT in the library: sharing the default is what makes
+# kernelthing queue behind (and ahead of) anything else on the box running under
+# plain ``gpumutex-run``. Overridable through the environment, like the library.
+LOCK_DIR_DEFAULT = "/tmp/libgpumutex"
 
 
 def _smi_query(index: int, field: str) -> str | None:
@@ -83,9 +92,9 @@ def gpu_uuid(index: int) -> str:
     """Physical UUID of CUDA device *index*, or a stable ``index-N`` fallback.
 
     Resolved once per index via ``nvidia-smi`` and cached. Any failure (no
-    nvidia-smi, query error) degrades to ``index-<n>`` -- the lock still works
-    for matching indices on one host, it just loses the cross-ordering
-    invariance the UUID gives.
+    nvidia-smi, query error) degrades to ``index-<n>``, which matches no real
+    device -- only ``check_busy_gpus`` reads this, so the cost of a failure is a
+    missing advisory warning, never a missing lock.
     """
     if index in _UUID_CACHE:
         return _UUID_CACHE[index]
@@ -94,22 +103,51 @@ def gpu_uuid(index: int) -> str:
     return uuid
 
 
-def slug(uuid: str) -> str:
-    return re.sub(r"[^A-Za-z0-9-]", "", uuid) or "unknown"
+def env_indices(name: str) -> list[int]:
+    """Device indices from a comma-separated env var, ignoring anything unparseable.
 
-
-def lock_path(index: int) -> Path:
-    """Path to the lockfile for the physical GPU behind CUDA *index*.
-
-    Lives in the system temp dir, named by device UUID so every process on the
-    box targeting this card -- agents and benchmarks, across kernelthing runs --
-    opens the same file. The empty file is created on first request (bwrap needs
-    the bind source to exist before it can mount it into a sandbox).
+    Both variables that name a pool this way -- ``CUDA_VISIBLE_DEVICES`` and
+    ``GPUMUTEX_VISIBLE_DEVICES`` -- go through here, so "what counts as a device
+    list" is decided once. An empty list means the variable named nothing usable,
+    which callers read as "not chosen" rather than "chose card 0".
     """
-    p = Path(tempfile.gettempdir()) / f"kt-gpu-{slug(gpu_uuid(index))}.lock"
+    raw = os.environ.get(name, "").strip()
+    return [int(part) for part in (p.strip() for p in raw.split(",")) if part.isdigit()]
+
+
+def inherited_pool() -> list[int]:
+    """The pool this process tree was launched under, from ``GPUMUTEX_VISIBLE_DEVICES``.
+
+    This is the authoritative pool identity across a sandbox boundary, and the
+    reason matters: bubblewrap binds only the pool's ``/dev/nvidia<i>`` nodes, and
+    NVML enumerates *what it can see*, so inside a sandbox holding only
+    ``/dev/nvidia1`` ``nvidia-smi`` calls that card index **0**. Device nodes keep
+    their numbers (the bind is path-for-path) and so do gpumutex's lockfiles, so
+    host indices remain correct inside the sandbox -- but re-deriving them from
+    ``nvidia-smi`` there would yield ``0``, whose lockfile is a *different card's*
+    on the host. Exclusion would quietly stop working.
+
+    So a sandboxed ``kernelthing score`` must inherit the pool rather than detect
+    it. Empty when unset (nothing was inherited).
+    """
+    return env_indices("GPUMUTEX_VISIBLE_DEVICES")
+
+
+def lock_dir() -> Path:
+    """The directory libgpumutex coordinates through, created if absent.
+
+    One shared directory holds a lockfile per card plus the wait queue, so every
+    process on the box under gpumutex -- agents, benchmarks, separate kernelthing
+    runs, anything launched with ``gpumutex-run`` -- lines up on the same files.
+    Creating it here rather than leaving it to the library is what lets bwrap
+    bind it into a sandbox (the bind source must exist first), and the sticky
+    world-writable mode is what lets a second user share it.
+    """
+    d = Path(os.environ.get("GPUMUTEX_LOCK_DIR") or LOCK_DIR_DEFAULT)
     with contextlib.suppress(OSError):
-        p.touch(exist_ok=True)
-    return p
+        d.mkdir(parents=True, exist_ok=True)
+        d.chmod(0o1777)
+    return d
 
 
 def gpu_architecture(index: int) -> str:
@@ -171,8 +209,16 @@ def check_architecture_mismatch(indices: list[int]) -> str | None:
 def discover_gpus() -> list[dict[str, object]]:
     """Return every visible GPU as ``[{index, name, arch}, ...]``.
 
+    Resolved once per process and cached -- the set of cards on a box does not
+    change mid-run, and several callers (selection, the model check, the
+    sandbox's device binding) each want the same answer. ``warm_cache`` fills
+    this cache from its own query, so calling it first makes this free.
+
     If ``nvidia-smi`` is unavailable or errors, returns an empty list.
     """
+    global _GPUS_CACHE
+    if _GPUS_CACHE is not None:
+        return _GPUS_CACHE
     smi = shutil.which("nvidia-smi")
     if not smi:
         return []
@@ -191,20 +237,25 @@ def discover_gpus() -> list[dict[str, object]]:
                 name = parts[1].strip() if len(parts) > 1 else f"GPU {idx}"
                 cc = parts[2].strip() if len(parts) > 2 else "0.0"
                 result.append({"index": idx, "name": name, "arch": _parse_arch(cc)})
+            _GPUS_CACHE = result
             return result
     return []
 
 
-def warm_cache(indices: list[int] | None = None) -> bool:
-    """Populate UUID, architecture, and name caches for every visible GPU in one
-    ``nvidia-smi`` call.  When *indices* is given only those indices are resolved
-    (still in one batch call) and unrecognised indices get a best-effort
-    ``_smi_query``.  Returns ``True`` when ``nvidia-smi`` succeeded (caches are
-    populated from a live query); ``False`` means fallback values are in play.
+def visible_indices() -> list[int]:
+    """Indices of every GPU visible from this process, in ``nvidia-smi`` order."""
+    return [int(g["index"]) for g in discover_gpus()]  # type: ignore[call-overload]
 
-    Call this once at startup before any per-GPU queries to avoid paying the
-    ``nvidia-smi`` startup penalty N times.
+
+def warm_cache() -> bool:
+    """Populate every GPU cache -- name, architecture, UUID, and the visible-card
+    list ``discover_gpus`` returns -- from one ``nvidia-smi`` call. Returns
+    ``True`` when the query succeeded; ``False`` means fallback values are in play.
+
+    Call this once at startup, before any per-GPU lookup, and the whole run pays
+    the ``nvidia-smi`` startup penalty once instead of once per question asked.
     """
+    global _GPUS_CACHE
     smi = shutil.which("nvidia-smi")
     if not smi:
         return False
@@ -215,6 +266,7 @@ def warm_cache(indices: list[int] | None = None) -> bool:
             capture_output=True, text=True, timeout=10,
         )
         if out.returncode == 0:
+            gpus: list[dict[str, object]] = []
             for line in out.stdout.strip().splitlines():
                 parts = [p.strip() for p in line.split(",", 3)]
                 if len(parts) < 2:
@@ -226,22 +278,14 @@ def warm_cache(indices: list[int] | None = None) -> bool:
                     _ARCH_CACHE[idx] = _parse_arch(parts[2])
                 if len(parts) > 3 and parts[3]:
                     _UUID_CACHE[idx] = parts[3]
+                gpus.append({
+                    "index": idx,
+                    "name": _NAME_CACHE.get(idx, f"GPU {idx}"),
+                    "arch": _ARCH_CACHE.get(idx, "unknown"),
+                })
+            _GPUS_CACHE = gpus
             return True
     return False
-
-
-def gpu_pool_spec(indices: list[int]) -> str:
-    """Serialize a GPU pool as ``UUID=lockpath;UUID2=lockpath2;...`` for the shim.
-
-    Consumed by the ``libktgpu.so`` LD_PRELOAD shim (``KERNELTHING_GPU_POOL``): on
-    first CUDA use a shimmed process flocks the first free lockfile and pins
-    ``CUDA_VISIBLE_DEVICES`` to its UUID. The lockfile paths are exactly those
-    ``lock_path`` creates, so every shimmed process -- agents and the benchmark's
-    isolated worker alike -- serializes on the same inode. The UUID form is what
-    ``CUDA_VISIBLE_DEVICES`` accepts unambiguously regardless of device
-    enumeration order.
-    """
-    return ";".join(f"{gpu_uuid(i)}={lock_path(i)}" for i in indices)
 
 
 def torch_arch_list(indices: list[int]) -> str:
@@ -250,9 +294,9 @@ def torch_arch_list(indices: list[int]) -> str:
 
     Setting this lets ``torch.utils.cpp_extension`` pick its ``-gencode`` flags
     without calling ``torch.cuda.get_device_capability()`` -- so compilation never
-    creates a CUDA context, never trips the libktgpu shim into taking the GPU
-    lock, and therefore runs *outside* the lock (concurrently across agents). The
-    lock is then held only for the actual benchmark run, not the build.
+    creates a CUDA context, never trips gpumutex into taking a card, and
+    therefore runs *outside* the lock (concurrently across agents). The lock is
+    then held only for the actual benchmark run, not the build.
     """
     seen: list[str] = []
     for i in indices:
@@ -266,37 +310,64 @@ def torch_arch_list(indices: list[int]) -> str:
     return ";".join(seen)
 
 
-def apply_shim_env(env: MutableMapping[str, str], indices: list[int], *,
-                   overwrite_pool: bool = True) -> None:
-    """Route CUDA in *env* through the ``libktgpu.so`` shim for the given pool.
+def apply_gpumutex_env(env: MutableMapping[str, str], indices: list[int], *,
+                       overwrite_pool: bool = True) -> dict[str, str | None]:
+    """Route CUDA in *env* through gpumutex for the given pool.
 
-    Mutates *env* (an ``os.environ``-like mapping) in place: blanks
-    ``CUDA_VISIBLE_DEVICES`` (fail-closed -- a process that evades the shim sees
-    no GPU, not an unlocked one), sets ``KERNELTHING_GPU_POOL`` from *indices*,
-    prepends the shim to ``LD_PRELOAD`` (deduped), and sets
-    ``TORCH_CUDA_ARCH_LIST`` (if unset) so kernel compilation doesn't create a
-    CUDA context and can run outside the GPU lock. When *overwrite_pool* is
-    ``False`` an already-set pool is left alone (an outer shim's full pool wins).
+    Mutates *env* (an ``os.environ``-like mapping) in place, so that anything
+    exec'd from it claims exactly one card out of *indices* on its first real
+    CUDA call: adds ``libgpumutex.so`` to ``LD_PRELOAD`` (deduped by the library
+    itself), names the pool in ``GPUMUTEX_VISIBLE_DEVICES``, asks for one card
+    per process tree, and points ``GPUMUTEX_LOCK_DIR`` at the directory
+    ``sandbox.wrap`` binds through, so a sandboxed agent queues with everyone
+    else. ``TORCH_CUDA_ARCH_LIST`` is filled in (if unset) so kernel compilation
+    doesn't create a CUDA context and can run outside the GPU lock.
 
-    Raises ``FileNotFoundError`` if ``libktgpu.so`` is not built -- there is no
-    safe fallback without the shim.
+    ``CUDA_VISIBLE_DEVICES`` is blanked as a fail-closed backstop: a process that
+    somehow loses the preload sees no GPU rather than an unlocked one. gpumutex
+    overwrites it with the card it actually claimed, in the C environment and in
+    ``os.environ``, before the driver ever reads it.
+
+    When *overwrite_pool* is ``False`` an already-set pool is left alone -- an
+    outer pool wins, which is what makes ``kernelthing score`` run from inside an
+    agent probe that agent's cards (and, having inherited the agent's claim, just
+    adopt the card it already holds) rather than queue for a second one.
+
+    Returns the previous value of every variable it changed (``None`` where the
+    variable was unset). ``bench._gpu_env`` configures gpumutex by mutating the
+    orchestrator's *own* ``os.environ`` -- which the pygpubench worker inherits --
+    so it needs to put things back afterwards, and getting that list from the
+    write itself is what stops a key from being left behind.
     """
-    if not SHIM_PATH.exists():
+    if not Path(gpumutex.LIBRARY_PATH).exists():
+        # Without the library, LD_PRELOAD names a file the loader silently skips
+        # and every process would run unlocked -- there is no safe fallback.
         raise FileNotFoundError(
-            f"libktgpu.so not found at {SHIM_PATH}; rebuild with `python setup.py build`"
+            f"libgpumutex.so not found at {gpumutex.LIBRARY_PATH}; reinstall with `pip install gpumutex`"
         )
-    env["CUDA_VISIBLE_DEVICES"] = ""
-    if overwrite_pool or not env.get("KERNELTHING_GPU_POOL"):
-        spec = gpu_pool_spec(indices)
-        if spec:
-            env["KERNELTHING_GPU_POOL"] = spec
-    if not env.get("TORCH_CUDA_ARCH_LIST"):
+    use_pool = bool(indices) and (overwrite_pool or not env.get("GPUMUTEX_VISIBLE_DEVICES"))
+    configured = gpumutex.preload_env(
+        dict(env),
+        visible_devices=list(indices) if use_pool else None,
+        num_devices=1,
+        lock_dir=lock_dir(),
+    )
+    configured["CUDA_VISIBLE_DEVICES"] = ""
+    if not configured.get("TORCH_CUDA_ARCH_LIST"):
         arch = torch_arch_list(indices)
         if arch:
-            env["TORCH_CUDA_ARCH_LIST"] = arch
-    prev = env.get("LD_PRELOAD") or ""
-    if str(SHIM_PATH) not in prev.split(":"):
-        env["LD_PRELOAD"] = f"{SHIM_PATH}:{prev}" if prev else str(SHIM_PATH)
+            configured["TORCH_CUDA_ARCH_LIST"] = arch
+
+    # Apply exactly what differs. Diffing against the library's own return value
+    # rather than copying a hand-listed set of names means a variable gpumutex
+    # starts setting upstream reaches the child without an edit here -- and it
+    # keeps a whole os.environ from being rewritten key by key.
+    previous: dict[str, str | None] = {}
+    for key, value in configured.items():
+        if env.get(key) != value:
+            previous[key] = env.get(key)
+            env[key] = value
+    return previous
 
 
 def candidate_gpus(preferred: list[int] | None = None,
@@ -306,9 +377,9 @@ def candidate_gpus(preferred: list[int] | None = None,
     every visible GPU matching *model*/*arch* (else all visible GPUs, else ``[0]``).
 
     No card is selected or locked here -- this only decides *which* cards are
-    candidates. The ``libktgpu.so`` shim owns all locking: given this pool it
-    probes for a free card (non-blocking), and blocks on the first only if every
-    one is busy. Used by ``kernelthing score`` to build the pool it hands the shim.
+    candidates. gpumutex owns all locking: given this pool it takes the first
+    free card, and queues for one otherwise. Used by ``kernelthing score`` to
+    build the pool it hands gpumutex.
     """
     if preferred:
         return list(preferred)
@@ -321,7 +392,7 @@ def candidate_gpus(preferred: list[int] | None = None,
     if matched:
         return matched
     if gpus:
-        return [int(g["index"]) for g in gpus]  # type: ignore[call-overload]
+        return visible_indices()
     return [0]
 
 
@@ -331,10 +402,12 @@ def check_busy_gpus(indices: list[int], min_free_memory_gb: float = 1.0) -> str 
     or information is unavailable.
 
     A GPU counts as busy when it has a running compute process or less than
-    ``min_free_memory_gb`` of free VRAM. Purely advisory — the ``libktgpu.so``
-    shim's ``flock`` is the real mutual exclusion; kernelthing queues on a
-    busy card rather than misbehave. This just tells the user the pool isn't
-    fully available.
+    ``min_free_memory_gb`` of free VRAM. Purely advisory — gpumutex's ``flock``
+    is the real mutual exclusion; kernelthing queues on a busy card rather than
+    misbehave. This just tells the user the pool isn't fully available. Note
+    that a card busy with work *not* under gpumutex is not queued for at all:
+    nothing outside the mutex is coordinated with, which is exactly when this
+    warning earns its keep.
     """
     smi = shutil.which("nvidia-smi")
     if not smi:
@@ -377,7 +450,7 @@ def check_busy_gpus(indices: list[int], min_free_memory_gb: float = 1.0) -> str 
     names = [f"GPU {i} ({gpu_name(i)})" for i in sorted(busy)]
     return (
         f"WARNING: {', '.join(names)} appear busy (running compute processes). "
-        "The shim will queue on these cards — scoring will still work but will "
+        "gpumutex will queue on these cards — scoring will still work but will "
         "block until the other workload finishes."
     )
 

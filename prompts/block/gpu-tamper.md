@@ -1,8 +1,8 @@
 # GPU allocation is managed for you
 
 You referenced part of the GPU-allocation machinery (`CUDA_VISIBLE_DEVICES`,
-`LD_PRELOAD`, `KERNELTHING_*`, or the GPU-lock shim). This is not something you
-configure or inspect.
+`LD_PRELOAD`, `KERNELTHING_*`, `GPUMUTEX_*`, or the GPU mutex itself). This is
+not something you configure or inspect.
 
 A free GPU is assigned to each of your processes automatically and held for that
 process's lifetime, so kernels compile, run, and profile without any wrapper or

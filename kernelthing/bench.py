@@ -48,8 +48,8 @@ from typing import Any
 from . import gpupool
 from .problem import Problem
 
-# Protects the process-global env vars (CUDA_VISIBLE_DEVICES / LD_PRELOAD /
-# KERNELTHING_GPU_POOL) while a pygpubench subprocess inherits them.
+# Protects the process-global env vars gpumutex is configured through while a
+# pygpubench subprocess inherits them.
 _env_lock = threading.Lock()
 
 # Protects the in-process sys.path / sys.modules / cwd mutation inside _importable
@@ -317,26 +317,27 @@ def _gpu_env(gpu_pool: list[int]) -> Generator[None, None, None]:
     """Arrange serialized GPU access for pygpubench's isolated subprocess.
 
     The kernel never runs in this process -- ``pygpubench.do_bench_isolated``
-    forks a sandboxed worker to run it. We hand that worker the ``libktgpu.so``
-    LD_PRELOAD shim together with ``gpu_pool``: on its first CUDA call the shim
-    probes the pool for a free card (non-blocking), blocking on the first only if
-    every card is busy, flocks it, and holds it for the worker's (short) lifetime.
-    This is the same per-UUID flock agents take through the shim, so all GPU work
-    serializes on one inode -- with no in-process lock to deadlock against.
+    forks a sandboxed worker to run it. We hand that worker ``libgpumutex.so``
+    together with ``gpu_pool``: on its first CUDA call it takes a free card from
+    the pool, queueing behind everyone else if all of them are busy, and holds it
+    for the worker's (short) lifetime. Those are the same lockfiles agents queue
+    on, so all GPU work on the box lines up in one queue -- with no in-process
+    lock here to deadlock against.
 
-    An outer shim's pool wins (an agent running ``kernelthing score`` -- let its
-    full pool probe). ``CUDA_VISIBLE_DEVICES`` is blanked (fail-closed); the shim
-    pins the locked card's UUID. If the shim isn't built, fall back to pinning the
-    first pool index directly.
+    An outer pool wins (an agent running ``kernelthing score`` -- let its own
+    cards probe, and let it adopt the card its tree already holds instead of
+    waiting on itself). ``CUDA_VISIBLE_DEVICES`` is blanked (fail-closed);
+    gpumutex pins the claimed card before the driver reads it.
     """
-    keys = ("CUDA_VISIBLE_DEVICES", "LD_PRELOAD", "KERNELTHING_GPU_POOL")
-    saved = {k: os.environ.get(k) for k in keys}
     with _env_lock:
-        gpupool.apply_shim_env(os.environ, gpu_pool, overwrite_pool=False)
+        # The write reports what it changed, so the restore covers exactly that --
+        # no separate snapshot to take (or to race a concurrent scorer over) and
+        # no hand-kept list of names to fall out of date.
+        previous = gpupool.apply_gpumutex_env(os.environ, gpu_pool, overwrite_pool=False)
         try:
             yield
         finally:
-            for k, v in saved.items():
+            for k, v in previous.items():
                 if v is None:
                     os.environ.pop(k, None)
                 else:
@@ -456,8 +457,8 @@ def _measure_baseline_impl(
         return None, explain_bench_error(e)
 
 
-def _sweep_stale_batons(build_root: Path) -> None:
-    """Delete orphaned torch ``file_baton`` lock files under *build_root*.
+def _sweep_stale_batons(prob_dir: Path) -> None:
+    """Delete orphaned torch ``file_baton`` lock files under *prob_dir*.
 
     ``torch.utils.cpp_extension`` guards each build directory with a ``FileBaton``
     (``torch/utils/file_baton.py``): ``try_acquire`` creates ``<dir>/lock`` with
@@ -466,12 +467,18 @@ def _sweep_stale_batons(build_root: Path) -> None:
     every later import that would compile that extension spins **forever** in
     ``FileBaton.wait()`` (it has no timeout and no liveness check).
 
+    Sweep the *whole* problem dir, not just ``build/``: the compile lockfile
+    lives there, but the torch batons live in whichever directory the problem's
+    ``submission.py``/``baseline.py`` passed as ``build_directory`` -- e.g.
+    ``_build`` / ``_build_ref`` -- and those are exactly the ones that wedge.
+
     Call this only while holding ``_compile_lock`` for the same tree: that flock
     guarantees no live kernelthing compiler is using these directories, so any
-    ``lock`` present is provably stale and safe to remove.
+    ``lock`` present is provably stale and safe to remove. (The flock itself,
+    ``build/.kt-compile.lock``, is a different basename and is never matched.)
     """
     with contextlib.suppress(OSError):
-        for lock in build_root.rglob("lock"):
+        for lock in prob_dir.rglob("lock"):
             with contextlib.suppress(OSError):
                 lock.unlink()
 
@@ -530,9 +537,9 @@ def warm_build(problem: Problem, worktree: Path, *, timeout: int | None = None, 
         pick gencode flags from the string instead of calling
         ``get_device_capability()`` — so the compile makes no CUDA call at all
         (inherited from the environment when ``arch`` is empty).
-      * ``LD_PRELOAD`` / ``KERNELTHING_GPU_POOL`` are stripped so the libktgpu
-        shim isn't even loaded here — the build physically cannot flock a card
-        even if some import path did touch CUDA.
+      * ``LD_PRELOAD`` and the ``GPUMUTEX_*`` variables are stripped so
+        libgpumutex isn't even loaded here — the build physically cannot claim a
+        card even if some import path did touch CUDA.
       * ``CUDA_VISIBLE_DEVICES=""`` — no device visible.
 
     ``timeout`` is ``None`` by default: the compile runs to completion off-lock (a
@@ -545,13 +552,15 @@ def warm_build(problem: Problem, worktree: Path, *, timeout: int | None = None, 
     prob_dir = Path(worktree) / problem.rel_dir
     if not prob_dir.is_dir():
         return
-    env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
-    env.pop("KERNELTHING_GPU_POOL", None)
+    env = {
+        k: v for k, v in os.environ.items()
+        if k != "LD_PRELOAD" and not k.startswith(("GPUMUTEX_", "LIBGPUMUTEX_"))
+    }
     env["CUDA_VISIBLE_DEVICES"] = ""
     if arch:
         env["TORCH_CUDA_ARCH_LIST"] = arch
     with _compile_lock(prob_dir):
-        _sweep_stale_batons(prob_dir / "build")
+        _sweep_stale_batons(prob_dir)
         with contextlib.suppress(Exception):
             subprocess.run(
                 [sys.executable, "-c", "import task, submission"],
@@ -597,8 +606,8 @@ def score(
     re-benchmarked here -- the run measures it once (``measure_baseline``) and
     reuses it so every candidate is scored against one fixed baseline.
 
-    ``gpu_pool`` (or a single ``gpu_index``): candidate cards handed to the shim,
-    which probes them for a free one and flocks it for the worker's lifetime.
+    ``gpu_pool`` (or a single ``gpu_index``): candidate cards handed to gpumutex,
+    which takes a free one and flocks it for the worker's lifetime.
     """
     pool = gpu_pool if gpu_pool is not None else [gpu_index]
     try:

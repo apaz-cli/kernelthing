@@ -61,9 +61,10 @@ class Config:
     evolve_seed: int = 0  # RNG seed for operator/parent sampling
 
     # --- GPU pool ---
-    # Pool of CUDA device indices the loop may use (--gpu 0 --gpu 1 / --gpu 0,1);
-    # tasks go to the least-busy device. Exclusivity is a per-device flock taken
-    # by the libktgpu.so shim (lockfiles named in kernelthing/gpupool.py), not
+    # Pool of CUDA device indices the loop may use. Normally detected from the
+    # problem's GPU model (cli.select_gpus) rather than left at this default;
+    # --gpu 0 --gpu 1 / --gpu 0,1 overrides. Tasks go to the least-busy device. Exclusivity is a per-device flock taken
+    # by gpumutex (lockfiles under kernelthing/gpupool.py's lock_dir()), not
     # in-process state, so agents and the bench never share a card -- even
     # across separate kernelthing processes on the same GPU.
     gpu_indices: list[int] = field(default_factory=lambda: [0])

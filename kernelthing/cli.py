@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -34,6 +33,13 @@ def _check_gpu_model(problem: Problem, gpus: list[int]) -> str | None:
         return None
     from . import gpupool
 
+    # An inherited pool carries host indices, and nvidia-smi renumbers inside a
+    # sandbox (see gpupool.inherited_pool), so looking those indices up here would
+    # name whichever card happens to sit at that renumbered slot -- possibly a
+    # different one. The host resolved and checked the pool before spawning the
+    # sandbox; asking again from in here can only produce a wrong answer.
+    if gpupool.inherited_pool():
+        return None
     bad: list[str] = []
     for idx in gpus:
         name = gpupool.gpu_name(idx)
@@ -44,7 +50,8 @@ def _check_gpu_model(problem: Problem, gpus: list[int]) -> str | None:
     return (
         f"\nProblem '{problem.name}' requires GPU model: {problem.gpu}\n"
         "but the following GPU(s) don't match:\n" + "\n".join(bad) + "\n\n"
-        "Use --gpu to pick matching GPUs, or remove the 'gpu' field from\n"
+        "Pick matching GPUs with `kernelthing run --gpu` or CUDA_VISIBLE_DEVICES,\n"
+        "or remove the 'gpu' field from\n"
         "the problem's problem.json if this restriction is wrong.\n"
     )
 
@@ -99,23 +106,64 @@ def duration(text: str) -> int:
 
 
 def default_gpu() -> list[int]:
-    """Seed ``--gpu`` from ``CUDA_VISIBLE_DEVICES``.
+    """The GPU pool named by ``CUDA_VISIBLE_DEVICES``, or ``[]`` if it names none.
 
     A bare ``CUDA_VISIBLE_DEVICES=1 kernelthing ...`` is the natural way to pick a
     GPU, but the env var alone is ignored: kernelthing *overrides*
     CUDA_VISIBLE_DEVICES on every subprocess from the configured GPU indices. So
-    honour it here as the default for ``--gpu`` (an explicit ``--gpu`` still wins).
-    Accepts a comma-separated list too (``CUDA_VISIBLE_DEVICES=0,1``).
+    honour it here as an explicit choice, ranking with ``--gpu`` (which still
+    wins). Accepts a comma-separated list too (``CUDA_VISIBLE_DEVICES=0,1``).
+
+    Empty means "not chosen", which is what lets ``select_gpus`` tell an unset
+    variable apart from a deliberate ``CUDA_VISIBLE_DEVICES=0`` and go detect a
+    pool instead of assuming card 0.
     """
-    raw = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
-    if not raw:
-        return [0]
-    indices: list[int] = []
-    for part in raw.split(","):
-        part = part.strip()
-        if part.isdigit():
-            indices.append(int(part))
-    return indices or [0]
+    from . import gpupool
+
+    return gpupool.env_indices("CUDA_VISIBLE_DEVICES")
+
+
+def select_gpus(preferred: list[int] | None, problem: Problem | None = None) -> list[int]:
+    """The GPU pool for a run: an explicit choice, else every card that fits.
+
+    *preferred* (``kernelthing run --gpu``) wins, then an inherited pool, then
+    ``CUDA_VISIBLE_DEVICES``; each is somebody naming the pool outright.
+    Otherwise the pool is *detected*, and detection is what keeps a multi-GPU box
+    from idling on card 0 or a mixed box from timing one problem on two different
+    architectures:
+
+    * With a problem in hand, its recorded GPU model is the criterion. A problem
+      is locked to the card it was authored on (``bootstrap`` records it), and its
+      baseline -- hence every speedup ever computed against it -- only means
+      anything on that model.
+    * Before the problem exists (bootstrap has to author and score on *something*),
+      fall back to every card matching the default device's model and
+      architecture, so whatever it picks, the pool is homogeneous.
+
+    Cards that match nothing are not silently swapped for something else: when no
+    card fits, ``candidate_gpus`` hands back what is visible and
+    ``_check_gpu_model`` refuses the run with a message naming the mismatch.
+    """
+    from . import gpupool
+
+    if preferred:
+        return list(preferred)
+    inherited = gpupool.inherited_pool()
+    if inherited:
+        # Launched inside a pool already (an agent's sandboxed `kernelthing
+        # score`, or a run under `gpumutex-run`): keep its host indices. Detecting
+        # afresh inside a sandbox would renumber them onto another card's lock.
+        return inherited
+    chosen = default_gpu()
+    if chosen:
+        return chosen
+    if problem is not None and problem.gpu:
+        return gpupool.candidate_gpus(model=problem.gpu)
+    # Nothing chosen and no problem: match the default device (CUDA index 0,
+    # since CUDA_VISIBLE_DEVICES named nothing above).
+    return gpupool.candidate_gpus(
+        model=gpupool.gpu_name(0), arch=gpupool.gpu_architecture(0)
+    )
 
 
 def read_objective(args: argparse.Namespace) -> str | None:
@@ -153,9 +201,15 @@ def resolve_problem(args: argparse.Namespace, cfg: Config) -> Problem:
 
 
 def run_loop(args: argparse.Namespace) -> int:
-    gpus: list[int] = args.gpu if args.gpu else default_gpu()
+    from . import gpucontrol, gpupool
 
-    from . import gpucontrol
+    # One nvidia-smi call up front: every later gpu_name/architecture/uuid lookup
+    # (selection, warnings, the arch list handed to builds) reads this cache.
+    gpupool.warm_cache()
+
+    # Provisional pool: bootstrap may have to author and score a problem before
+    # there is a problem to match against. Narrowed below once one exists.
+    gpus: list[int] = select_gpus(args.gpu)
 
     cfg = Config(
         model=args.model,
@@ -178,9 +232,16 @@ def run_loop(args: argparse.Namespace) -> int:
         mem_clock_lock=gpucontrol.parse_mhz_pair(args.lock_mem),
     )
 
-    from . import gpupool
+    try:
+        problem = resolve_problem(args, cfg)
+    except (FileNotFoundError, RuntimeError, KeyError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
 
-    gpupool.warm_cache(gpus)
+    # Now that the problem is known, re-select against the model it is locked to:
+    # an existing problem authored on one card must not be scored on another.
+    gpus = select_gpus(args.gpu, problem)
+    cfg.gpu_indices = gpus
 
     busy_warning = gpupool.check_busy_gpus(gpus)
     if busy_warning:
@@ -194,13 +255,6 @@ def run_loop(args: argparse.Namespace) -> int:
             if ans not in ("y", "yes"):
                 return 1
 
-    try:
-        problem = resolve_problem(args, cfg)
-    except (FileNotFoundError, RuntimeError, KeyError, OSError) as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 2
-
-    if not args.override_gpu:
         gpu_err = _check_gpu_model(problem, gpus)
         if gpu_err:
             print(gpu_err, file=sys.stderr)
@@ -250,9 +304,11 @@ def score_command(argv: list[str]) -> int:
     (``validate_problem``) and every loop round -- so a green here means the
     problem (or a kernel edit) scores correct for real.
 
-    ``--gpu N`` (repeatable) picks the GPU; without it, any free GPU of the same
-    model as the default device (``CUDA_VISIBLE_DEVICES``/GPU 0) is used, falling
-    back to a blocking lock on GPU 0 if all are busy.
+    There is no GPU flag: the pool is whatever the caller already put this process
+    tree in (``GPUMUTEX_VISIBLE_DEVICES``, how the orchestrator and every agent
+    sandbox pin a card), else every free card matching the problem's GPU model.
+    gpumutex hands out one of them on the first CUDA call and queues if all are
+    busy, so scoring never needs to be told which card to take.
     """
     from . import bench, gpupool
 
@@ -268,13 +324,9 @@ def score_command(argv: list[str]) -> int:
         default=".",
         help="problem dir containing problem.json (default: current dir)",
     )
-    p.add_argument(
-        "--gpu",
-        type=int,
-        action="append",
-        help="CUDA device index to score on (may be repeated). Without it the "
-        "scorer picks any free GPU of the same model as the default device.",
-    )
+    # Escape hatch for scoring a problem on a GPU model it was not authored on.
+    # Hidden: the mismatch it waives makes the resulting metric incomparable with
+    # every other score of that problem, so it is not something to reach for.
     p.add_argument(
         "--override-gpu",
         action="store_true",
@@ -293,25 +345,19 @@ def score_command(argv: list[str]) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 2
 
-    if not args.override_gpu and args.gpu:
-        gpu_err = _check_gpu_model(problem, args.gpu)
+    gpupool.warm_cache()
+    pool = select_gpus(None, problem)
+    if not args.override_gpu:
+        # A problem whose model matches no card here would otherwise be scored on
+        # whatever is around, and its baseline means nothing on another model.
+        # (An inherited pool is exempt -- see _check_gpu_model.)
+        gpu_err = _check_gpu_model(problem, pool)
         if gpu_err:
             print(gpu_err, file=sys.stderr)
             return 2
-
-    if args.gpu:
-        pool = gpupool.candidate_gpus(preferred=args.gpu)
-    elif problem.gpu:
-        pool = gpupool.candidate_gpus(model=problem.gpu)
-    else:
-        default_index = default_gpu()[0]
-        pool = gpupool.candidate_gpus(
-            model=gpupool.gpu_name(default_index),
-            arch=gpupool.gpu_architecture(default_index),
-        )
-    # Compile the kernel off-lock first (pure host-side nvcc, no GPU): the shimmed
-    # pygpubench worker then reuses the cached .so instead of compiling while
-    # holding the card, so the lock covers only the actual run.
+    # Compile the kernel off-lock first (pure host-side nvcc, no GPU): the
+    # preloaded pygpubench worker then reuses the cached .so instead of compiling
+    # while holding the card, so the lock covers only the actual run.
     bench.warm_build(problem, problem.repo_root, arch=gpupool.torch_arch_list(pool))
 
     # Baseline denominator for pct_baseline/speedup: pin the one passed in, or (with
@@ -327,9 +373,9 @@ def score_command(argv: list[str]) -> int:
             print(json.dumps({**result, "correct": False, "metric": None, "error": berr}))
             return 1
     # GPU access is serialized inside bench.score: it hands pygpubench's isolated
-    # worker the libktgpu.so LD_PRELOAD shim together with this candidate pool. The
-    # shim probes the pool for a free card and flocks it for the worker's lifetime.
-    # No in-process flock here -- taking one would deadlock against the shim's.
+    # worker libgpumutex.so together with this candidate pool. gpumutex takes a
+    # free card from it and holds it for the worker's lifetime. No in-process
+    # flock here -- taking one would deadlock against gpumutex's.
     correct, metric, err, detail = bench.score(
         problem, problem.repo_root, gpu_pool=pool, baseline_median=baseline_median
     )
@@ -508,8 +554,8 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         action="append",
         help="CUDA device index to pin (may be given multiple times, e.g. "
-        "--gpu 0 --gpu 1). Defaults to $CUDA_VISIBLE_DEVICES "
-        "when set, else [0].",
+        "--gpu 0 --gpu 1). Defaults to $CUDA_VISIBLE_DEVICES when set, else "
+        "every card matching the problem's GPU model.",
     )
     runtime.add_argument(
         "--power-limit",

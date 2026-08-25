@@ -321,18 +321,19 @@ function checkBash(cfg, command) {
   if (/\.humanize\b/.test(c) && commandModifiesFile(c, "plan\\.md")) {
     return block(cfg, "plan-backup-protected", {}, "The plan.md backup in the loop directory cannot be modified.");
   }
-  // GPU allocation is mediated by the libktgpu.so LD_PRELOAD shim: on first CUDA
-  // use, a shimmed process flocks a free card and pins CUDA_VISIBLE_DEVICES to it.
+  // GPU allocation is mediated by gpumutex, preloaded into every agent process:
+  // on first CUDA use it claims a free card and pins CUDA_VISIBLE_DEVICES to it.
   // Agents must not touch that machinery. There is no legitimate reason for an
   // agent command to reference these names, so mentioning any of them is blocked:
   //   - CUDA_VISIBLE_DEVICES: setting/unsetting would pick a card without a lock
-  //   - LD_PRELOAD: unsetting would evade the shim entirely
-  //   - KERNELTHING_GPU_POOL / KERNELTHING_GUARD: the shim/guard's own config
-  //   - libktgpu / oc_guard / guard_core: reading the mechanism's internals
-  if (/\b(cuda_visible_devices|ld_preload|kernelthing_gpu_pool|kernelthing_guard|libktgpu|oc_guard|guard_core)\b/.test(c)) {
+  //   - LD_PRELOAD: unsetting would evade the mutex entirely
+  //   - GPUMUTEX_* / LIBGPUMUTEX_*: the mutex's own config and claim record
+  //     (LIBGPUMUTEX_CLAIMED forged by hand is how you would try to jump the queue)
+  //   - KERNELTHING_GUARD / oc_guard / guard_core: the guard's own internals
+  if (/\b(cuda_visible_devices|ld_preload|kernelthing_guard|oc_guard|guard_core)\b|[a-z_]*gpumutex[a-z_]*/.test(c)) {
     return block(cfg, "gpu-tamper", {},
       "GPU allocation is managed automatically. Do not set, unset, inspect, or reference " +
-      "CUDA_VISIBLE_DEVICES, LD_PRELOAD, KERNELTHING_* or the GPU-lock shim.");
+      "CUDA_VISIBLE_DEVICES, LD_PRELOAD, KERNELTHING_*, GPUMUTEX_* or the GPU mutex.");
   }
   // A bare environment dump would leak the same machinery (a targeted `printenv
   // LD_PRELOAD` is already caught above; this catches `env` / `printenv` alone).
