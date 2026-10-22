@@ -1,3 +1,5 @@
+
+
 # kernelthing
 
 A kernel optimization autoresearch loop built on top of [`opencode`](https://github.com/sst/opencode) and DeepSeek V4.
@@ -19,6 +21,7 @@ git submodule update --init # fetch vendored KernelWiki + ncu-report-skill
 
 # external prerequisites
 opencode --version     # CLI agent on PATH + DEEPSEEK_API_KEY
+node --version         # Node.js (for the opencode guard plugin)
 bwrap --version        # bubblewrap sandbox
 nvcc --version         # CUDA compiler (for problems/gemm)
 # As well as whatever else your kernels might need.
